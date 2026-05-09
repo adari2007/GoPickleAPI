@@ -51,12 +51,12 @@ export interface DuprCsvRow {
   playerB2DuprId: string;
   playerB2ExternalId: string;
   emptyS: string;
-  game1Team1: number;
-  game1Team2: number;
-  game2Team1: number;
-  game2Team2: number;
-  game3Team1: number;
-  game3Team2: number;
+  game1Team1: number | "";
+  game1Team2: number | "";
+  game2Team1: number | "";
+  game2Team2: number | "";
+  game3Team1: number | "";
+  game3Team2: number | "";
   game4Team1: number | "";
   game4Team2: number | "";
   game5Team1: number | "";

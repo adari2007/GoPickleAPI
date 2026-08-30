@@ -846,6 +846,76 @@ export function createApp() {
     }
   });
 
+  // ── Divisions: add / remove after creation (organizer only) ────────────────
+  app.post("/tournaments/:id/events", async (req, res) => {
+    const parsed = z.object({
+      organizerId: z.string(),
+      eventType: z.string().min(1),
+      skillLevel: z.string().default("OPEN"),
+      ageBracket: z.enum(["OPEN", "YOUNG", "SENIOR"]).default("OPEN")
+    }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ message: "Provide organizerId, eventType, and optional skillLevel/ageBracket." });
+    const { organizerId, eventType, skillLevel, ageBracket } = parsed.data;
+    const client = await pool.connect();
+    try {
+      const tRes = await client.query(`SELECT created_by, event_type, status FROM ${s}.tournaments WHERE id=$1`, [req.params.id]);
+      if (tRes.rows.length === 0) return res.status(404).json({ message: "Tournament not found." });
+      if (tRes.rows[0].created_by !== organizerId) return res.status(403).json({ message: "Organizer only." });
+      if (["COMPLETED", "CANCELLED"].includes(tRes.rows[0].status)) {
+        return res.status(400).json({ message: "Cannot add divisions to a finished tournament." });
+      }
+
+      const eid = `te_${nanoid(8)}`;
+      const ins = await client.query(
+        `INSERT INTO ${s}.tournament_events (id, tournament_id, event_type, skill_level, age_bracket) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING *`,
+        [eid, req.params.id, eventType, skillLevel, ageBracket]
+      );
+      if (ins.rows.length === 0) return res.status(409).json({ message: "This division already exists." });
+
+      // Keep the event_type summary column in sync.
+      const summary = new Set(String(tRes.rows[0].event_type ?? "").split(",").map((x: string) => x.trim()).filter(Boolean));
+      summary.add(eventType);
+      await client.query(`UPDATE ${s}.tournaments SET event_type=$1 WHERE id=$2`, [[...summary].join(","), req.params.id]);
+
+      return res.status(201).json({ event: rowToTournamentEvent(ins.rows[0]) });
+    } finally {
+      client.release();
+    }
+  });
+
+  app.delete("/tournaments/:id/events/:eventId", async (req, res) => {
+    const parsed = z.object({ organizerId: z.string() }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ message: "Provide organizerId." });
+    const client = await pool.connect();
+    try {
+      const tRes = await client.query(`SELECT created_by FROM ${s}.tournaments WHERE id=$1`, [req.params.id]);
+      if (tRes.rows.length === 0) return res.status(404).json({ message: "Tournament not found." });
+      if (tRes.rows[0].created_by !== parsed.data.organizerId) return res.status(403).json({ message: "Organizer only." });
+
+      const evRes = await client.query(`SELECT * FROM ${s}.tournament_events WHERE id=$1 AND tournament_id=$2`, [req.params.eventId, req.params.id]);
+      if (evRes.rows.length === 0) return res.status(404).json({ message: "Division not found." });
+
+      // Only an empty division can be removed.
+      const [regs, matches] = await Promise.all([
+        client.query(`SELECT id FROM ${s}.tournament_registrations WHERE tournament_event_id=$1 LIMIT 1`, [req.params.eventId]),
+        client.query(`SELECT id FROM ${s}.tournament_matches WHERE tournament_event_id=$1 LIMIT 1`, [req.params.eventId])
+      ]);
+      if (regs.rows.length > 0 || matches.rows.length > 0) {
+        return res.status(400).json({ message: "This division has registrations or matches and cannot be removed." });
+      }
+
+      await client.query(`DELETE FROM ${s}.tournament_events WHERE id=$1`, [req.params.eventId]);
+
+      // Recompute the event_type summary from remaining divisions.
+      const remaining = await client.query(`SELECT DISTINCT event_type FROM ${s}.tournament_events WHERE tournament_id=$1`, [req.params.id]);
+      await client.query(`UPDATE ${s}.tournaments SET event_type=$1 WHERE id=$2`, [remaining.rows.map((r: any) => r.event_type).join(","), req.params.id]);
+
+      return res.json({ message: "Division removed." });
+    } finally {
+      client.release();
+    }
+  });
+
   app.get("/tournaments/:id/dupr-export.csv", async (req, res) => {
     const tournamentId = req.params.id;
     const client = await pool.connect();

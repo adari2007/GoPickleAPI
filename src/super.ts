@@ -3,7 +3,7 @@ import bcrypt from "bcryptjs";
 import { nanoid } from "nanoid";
 import { z } from "zod";
 import { pool } from "./db.js";
-import { bustOrgCache, rowToOrg } from "./tenant.js";
+import { bustOrgCache, getOrgBySlug, rowToOrg } from "./tenant.js";
 import { requireSuperAdmin, signSuperToken } from "./auth.js";
 import { logoDataSchema, publicOrg, settingsSchema, themeSchema } from "./orgs.js";
 
@@ -102,6 +102,85 @@ export function registerSuperRoutes(app: Express) {
     try {
       const r = await pool.query(`SELECT * FROM ${CONTROL}.orgs ORDER BY created_at ASC`);
       return res.json({ orgs: r.rows.map((row) => publicOrg(rowToOrg(row))) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ── Org members: super admin lists, creates, and promotes/demotes ─────────
+  // These operate directly on the org's schema (resolved from the registry),
+  // so a super admin can manage any organization's admins.
+
+  app.get("/super/orgs/:slug/members", requireSuperAdmin, async (req, res, next) => {
+    try {
+      const org = await getOrgBySlug(req.params.slug);
+      if (!org) return res.status(404).json({ message: "Unknown organization." });
+      const q = `"${org.schemaName}"`;
+      const r = await pool.query(`SELECT id, name, email, phone, role FROM ${q}.users ORDER BY (role = 'ADMIN') DESC, name ASC`);
+      return res.json({
+        members: r.rows.map((row) => ({
+          id: row.id, name: row.name, email: row.email ?? undefined,
+          phone: row.phone ?? undefined, role: row.role ?? "MEMBER"
+        }))
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post("/super/orgs/:slug/members", requireSuperAdmin, async (req, res, next) => {
+    try {
+      const parsed = z.object({
+        name: z.string().min(2),
+        email: z.string().email().optional(),
+        phone: z.string().min(7).optional(),
+        password: z.string().min(6),
+        role: z.enum(["ADMIN", "MEMBER"]).default("ADMIN")
+      }).safeParse(req.body);
+      if (!parsed.success || (!parsed.data.email && !parsed.data.phone)) {
+        return res.status(400).json({ message: "Provide name, password, role, and email or phone." });
+      }
+      const org = await getOrgBySlug(req.params.slug);
+      if (!org) return res.status(404).json({ message: "Unknown organization." });
+      const q = `"${org.schemaName}"`;
+      const { name, email, phone, password, role } = parsed.data;
+
+      const existing = await pool.query(
+        `SELECT id FROM ${q}.users WHERE ($1::text IS NOT NULL AND lower(email)=lower($1)) OR ($2::text IS NOT NULL AND phone=$2) LIMIT 1`,
+        [email ?? null, phone ?? null]
+      );
+      if (existing.rows.length > 0) {
+        return res.status(409).json({ message: "A user with this email or phone already exists in this organization. Use the role controls to promote them instead." });
+      }
+
+      const passwordHash = await bcrypt.hash(password, 10);
+      const id = `u_${nanoid(8)}`;
+      await pool.query(
+        `INSERT INTO ${q}.users (id, name, email, phone, buddy_ids, password_hash, role) VALUES ($1,$2,$3,$4,'{}',$5,$6)`,
+        [id, name, email ?? null, phone ?? null, passwordHash, role]
+      );
+      return res.status(201).json({ member: { id, name, email, phone, role } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch("/super/orgs/:slug/members/:userId/role", requireSuperAdmin, async (req, res, next) => {
+    try {
+      const parsed = z.object({ role: z.enum(["ADMIN", "MEMBER"]) }).safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ message: "Role must be ADMIN or MEMBER." });
+      const org = await getOrgBySlug(req.params.slug);
+      if (!org) return res.status(404).json({ message: "Unknown organization." });
+      const q = `"${org.schemaName}"`;
+      if (parsed.data.role === "MEMBER") {
+        const admins = await pool.query(`SELECT id FROM ${q}.users WHERE role = 'ADMIN' AND id <> $1 LIMIT 1`, [req.params.userId]);
+        if (admins.rows.length === 0) {
+          return res.status(400).json({ message: "An organization must keep at least one admin — add another admin first." });
+        }
+      }
+      const r = await pool.query(`UPDATE ${q}.users SET role = $1 WHERE id = $2 RETURNING id, name, role`, [parsed.data.role, req.params.userId]);
+      if (r.rows.length === 0) return res.status(404).json({ message: "User not found." });
+      return res.json({ member: r.rows[0] });
     } catch (err) {
       next(err);
     }

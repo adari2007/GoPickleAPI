@@ -239,6 +239,38 @@ export function registerSuperRoutes(app: Express) {
     }
   });
 
+  // ── Permanently delete an org ──────────────────────────────────────────────
+  // Irreversible: drops the org's entire Postgres schema (all its users,
+  // clubs, tournaments, everything) and removes its control-schema record.
+  // Requires confirmSlug to match exactly, as a guard against a mistaken or
+  // mistyped call, and refuses to delete whichever org is configured as the
+  // default (DB_SCHEMA env) since server boot assumes it always exists.
+  app.delete("/super/orgs/:slug", requireSuperAdmin, async (req, res, next) => {
+    try {
+      const parsed = z.object({ confirmSlug: z.string() }).safeParse(req.body);
+      if (!parsed.success || parsed.data.confirmSlug !== req.params.slug) {
+        return res.status(400).json({ message: "Provide confirmSlug matching the organization's slug exactly to confirm permanent deletion." });
+      }
+
+      const existing = await pool.query(`SELECT * FROM ${CONTROL}.orgs WHERE slug = $1`, [req.params.slug]);
+      if (existing.rows.length === 0) return res.status(404).json({ message: "Unknown organization." });
+      const org = existing.rows[0];
+
+      const defaultSchema = process.env.DB_SCHEMA || "GoPickle";
+      if (org.schema_name === defaultSchema) {
+        return res.status(400).json({ message: "The default organization cannot be deleted." });
+      }
+
+      await pool.query(`DROP SCHEMA IF EXISTS "${org.schema_name}" CASCADE`);
+      await pool.query(`DELETE FROM ${CONTROL}.orgs WHERE slug = $1`, [req.params.slug]);
+      bustOrgCache(req.params.slug);
+
+      return res.json({ message: `Organization "${req.params.slug}" permanently deleted.` });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // ── Update an org: features, theme, name, logo, status ────────────────────
   app.patch("/super/orgs/:slug", requireSuperAdmin, async (req, res, next) => {
     try {

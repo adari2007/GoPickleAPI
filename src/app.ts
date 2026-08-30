@@ -997,6 +997,72 @@ export function createApp() {
     }
   });
 
+  // ── Winners Circle: every declared placement across every tournament ───────
+  // A hall-of-fame view for the whole org — most recent tournament first,
+  // grouped by division, podium ordered. Only tournaments with at least one
+  // declared placement appear; a still-in-progress tournament with no winners
+  // yet is simply absent rather than showing an empty entry.
+  app.get("/winners", async (_req, res) => {
+    const client = await pool.connect();
+    try {
+      const placementsRes = await client.query(`
+        SELECT p.id, p.tournament_id, p.position, p.player_ids, p.label, p.note, p.event_id,
+               t.name AS tournament_name, t.start_date, t.end_date, t.format,
+               e.event_type, e.skill_level, e.age_bracket
+        FROM ${s}.tournament_placements p
+        JOIN ${s}.tournaments t ON t.id = p.tournament_id
+        LEFT JOIN ${s}.tournament_events e ON e.id = p.event_id
+        WHERE p.sub_division_id IS NULL
+        ORDER BY COALESCE(t.start_date, to_char(t.created_at, 'YYYY-MM-DD')) DESC, t.created_at DESC,
+                 e.event_type ASC NULLS FIRST, e.skill_level ASC NULLS FIRST, e.age_bracket ASC NULLS FIRST,
+                 p.position ASC
+      `);
+
+      const allPlayerIds = [...new Set(placementsRes.rows.flatMap((r: any) => r.player_ids ?? []))];
+      const nameMap = new Map<string, string>();
+      if (allPlayerIds.length > 0) {
+        const usersRes = await client.query(`SELECT id, name FROM ${s}.users WHERE id = ANY($1)`, [allPlayerIds]);
+        for (const u of usersRes.rows) nameMap.set(u.id, u.name);
+      }
+
+      const tournamentsMap = new Map<string, any>();
+      for (const r of placementsRes.rows) {
+        if (!tournamentsMap.has(r.tournament_id)) {
+          tournamentsMap.set(r.tournament_id, {
+            id: r.tournament_id, name: r.tournament_name, startDate: r.start_date,
+            endDate: r.end_date, format: r.format, divisions: new Map<string, any>()
+          });
+        }
+        const t = tournamentsMap.get(r.tournament_id);
+        const divKey = r.event_id ?? "general";
+        if (!t.divisions.has(divKey)) {
+          t.divisions.set(divKey, {
+            eventId: r.event_id ?? undefined,
+            eventType: r.event_type ?? undefined,
+            skillLevel: r.skill_level ?? undefined,
+            ageBracket: r.age_bracket ?? undefined,
+            placements: []
+          });
+        }
+        t.divisions.get(divKey).placements.push({
+          position: r.position,
+          playerNames: (r.player_ids ?? []).map((id: string) => nameMap.get(id) ?? id.slice(-4)),
+          label: r.label ?? undefined,
+          note: r.note ?? undefined
+        });
+      }
+
+      const tournaments = [...tournamentsMap.values()].map(t => ({
+        ...t,
+        divisions: [...t.divisions.values()]
+      }));
+
+      return res.json({ tournaments });
+    } finally {
+      client.release();
+    }
+  });
+
   app.get("/tournaments/:id", async (req, res) => {
     const client = await pool.connect();
     try {

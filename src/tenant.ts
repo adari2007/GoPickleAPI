@@ -210,7 +210,7 @@ const FEATURE_PREFIXES: Array<[RegExp, keyof OrgFeatures]> = [
   [/^\/buddies(\/|$)/, "buddies"],
   [/^\/(clubs|club-invites|club-join-requests|club-sessions)(\/|$)/, "clubs"],
   [/^\/games(\/|$)/, "games"],
-  [/^\/(tournaments|tournament-matches|tournament-partner-invites)(\/|$)/, "tournaments"],
+  [/^\/(tournaments|tournament-matches|tournament-partner-invites|winners)(\/|$)/, "tournaments"],
   [/^\/(leagues|league-weeks|league-week-results)(\/|$)/, "leagues"],
   [/^\/quick-play(\/|$)/, "quickPlay"]
 ];

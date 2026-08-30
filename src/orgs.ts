@@ -135,7 +135,7 @@ export function registerOrgRoutes(app: Express) {
       if (!org || org.status !== "READY") {
         return res.status(404).json({ message: "Unknown organization." });
       }
-      res.set("Cache-Control", "public, max-age=60");
+      res.set("Cache-Control", "no-store");
       return res.json({
         slug: org.slug,
         name: org.name,

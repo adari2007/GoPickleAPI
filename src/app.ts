@@ -6,18 +6,29 @@ import { z } from "zod";
 import { pool } from "./db.js";
 import { buildDuprCsvRows, toDuprCsv } from "./duprCsv.js";
 import { GameFormat, GameType } from "./types.js";
-
-const schema = process.env.DB_SCHEMA || "GoPickle";
-const s = `"${schema}"`;
+import { s, currentOrg, tenantResolver, featureGate } from "./tenant.js";
+import { requireAuth, signToken } from "./auth.js";
+import { registerOrgRoutes } from "./orgs.js";
+import { registerSuperRoutes } from "./super.js";
 
 export function createApp() {
   const app = express();
   app.use(cors());
-  app.use(express.json());
+  app.use(express.json({ limit: "12mb" }));
 
   app.get("/health", (_req, res) => {
     res.json({ ok: true, service: "gopickle-api" });
   });
+
+  // Org management + super admin routes resolve their org (if any) from the
+  // path, so they mount BEFORE the header-based tenant middleware.
+  registerOrgRoutes(app);
+  registerSuperRoutes(app);
+
+  // Everything below runs inside an organization context (X-Org-Slug header)
+  // and is gated by that org's enabled features.
+  app.use(tenantResolver);
+  app.use(featureGate);
 
   // ── Auth ──────────────────────────────────────────────────────────────────
 
@@ -52,7 +63,7 @@ export function createApp() {
         [id, name, email ?? null, phone ?? null, passwordHash]
       );
       const user = rowToUser(result.rows[0]);
-      return res.status(201).json({ token: `demo-token-${user.id}`, user });
+      return res.status(201).json({ token: signToken({ userId: user.id, orgId: currentOrg().id }), user });
     } finally {
       client.release();
     }
@@ -102,11 +113,14 @@ export function createApp() {
         user = rowToUser(updated.rows[0]);
       }
 
-      return res.json({ token: `demo-token-${user.id}`, user });
+      return res.json({ token: signToken({ userId: user.id, orgId: currentOrg().id }), user });
     } finally {
       client.release();
     }
   });
+
+  // Every route below requires a valid token for the resolved organization.
+  app.use(requireAuth);
 
   // ── Users ─────────────────────────────────────────────────────────────────
 
@@ -795,12 +809,16 @@ export function createApp() {
       description: z.string().optional(),
       roundRobinType: z.enum(["FIXED", "SWITCH"]).optional().default("FIXED"),
       clubId: z.string().optional(),
-      isDuprReported: z.boolean().optional().default(false)
+      isDuprReported: z.boolean().optional().default(false),
+      registrationContact: z.string().max(500).optional(),
+      tournamentContact: z.string().max(500).optional(),
+      coordinators: z.array(z.object({ name: z.string().min(1).max(80), contact: z.string().max(200).optional(), role: z.string().max(80).optional() })).max(20).optional(),
+      bannerData: z.string().regex(/^data:image\//).max(2_000_000).optional()
     });
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: "Invalid tournament payload." });
 
-    const { createdBy, name, events, format, maxTeams, location, startDate, endDate, registrationStartDate, registrationEndDate, withdrawDeadline, description, roundRobinType, clubId, isDuprReported } = parsed.data;
+    const { createdBy, name, events, format, maxTeams, location, startDate, endDate, registrationStartDate, registrationEndDate, withdrawDeadline, description, roundRobinType, clubId, isDuprReported, registrationContact, tournamentContact, coordinators, bannerData } = parsed.data;
     const eventTypeSummary = [...new Set(events.map(e => e.eventType))].join(",");
 
     const client = await pool.connect();
@@ -808,9 +826,9 @@ export function createApp() {
       const id = `t_${nanoid(8)}`;
       const result = await client.query(
         `INSERT INTO ${s}.tournaments
-           (id, name, event_type, format, max_teams, location, start_date, end_date, registration_start_date, registration_end_date, withdraw_deadline, description, round_robin_type, club_id, created_by, participant_ids, status, is_dupr_reported, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'{}','PLANNED',$16,now()) RETURNING *`,
-        [id, name, eventTypeSummary, format, maxTeams ?? null, location ?? null, startDate ?? null, endDate ?? null, registrationStartDate ?? null, registrationEndDate ?? null, withdrawDeadline ?? null, description ?? null, roundRobinType ?? "FIXED", clubId ?? null, createdBy, isDuprReported ?? false]
+           (id, name, event_type, format, max_teams, location, start_date, end_date, registration_start_date, registration_end_date, withdraw_deadline, description, round_robin_type, club_id, created_by, participant_ids, status, is_dupr_reported, registration_contact, tournament_contact, coordinators, banner_data, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'{}','PLANNED',$16,$17,$18,$19,$20,now()) RETURNING *`,
+        [id, name, eventTypeSummary, format, maxTeams ?? null, location ?? null, startDate ?? null, endDate ?? null, registrationStartDate ?? null, registrationEndDate ?? null, withdrawDeadline ?? null, description ?? null, roundRobinType ?? "FIXED", clubId ?? null, createdBy, isDuprReported ?? false, registrationContact ?? null, tournamentContact ?? null, JSON.stringify(coordinators ?? []), bannerData ?? null]
       );
 
       // Insert divisions
@@ -888,7 +906,7 @@ export function createApp() {
     try {
       const tRes = await client.query(`SELECT * FROM ${s}.tournaments WHERE id=$1`, [req.params.id]);
       if (tRes.rows.length === 0) return res.status(404).json({ message: "Tournament not found." });
-      const tournament = rowToTournament(tRes.rows[0]);
+      const tournament = { ...rowToTournament(tRes.rows[0]), bannerData: tRes.rows[0].banner_data ?? undefined };
 
       const [regsRes, matchesRes, placementsRes, eventsRes] = await Promise.all([
         client.query(`
@@ -929,6 +947,8 @@ export function createApp() {
         partnerDuprId: r.partner_dupr_id ?? undefined,
         partnerDuprRating: r.partner_dupr_rating != null ? parseFloat(r.partner_dupr_rating) : undefined,
         status: r.status,
+        paymentStatus: r.payment_status ?? "NONE",
+        hasPaymentProof: !!r.payment_proof,
         registeredAt: r.registered_at
       }));
 
@@ -1059,12 +1079,13 @@ export function createApp() {
       duprRating: z.number().min(0).max(8).optional(),
       partnerDuprId: z.string().optional(),
       partnerDuprRating: z.number().min(0).max(8).optional(),
-      teamName: z.string().min(1).max(60).optional()
+      teamName: z.string().min(1).max(60).optional(),
+      paymentProof: z.string().regex(/^data:image\//).max(8_000_000).optional()
     });
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: "Invalid registration payload." });
 
-    const { userId, tournamentEventId, partnerId, duprId, duprRating, partnerDuprId, partnerDuprRating, teamName } = parsed.data;
+    const { userId, tournamentEventId, partnerId, duprId, duprRating, partnerDuprId, partnerDuprRating, teamName, paymentProof } = parsed.data;
     const client = await pool.connect();
     try {
       const tRes = await client.query(`SELECT * FROM ${s}.tournaments WHERE id=$1`, [req.params.id]);
@@ -1232,8 +1253,8 @@ export function createApp() {
       const status = "CONFIRMED";
       const regId = `tr_${nanoid(8)}`;
       await client.query(
-        `INSERT INTO ${s}.tournament_registrations (id, tournament_id, tournament_event_id, player_id, partner_id, status, team_name, player_dupr_rating, partner_dupr_id, partner_dupr_rating) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-        [regId, req.params.id, tournamentEventId ?? null, userId, partnerId ?? null, status, teamName ?? null, duprRating ?? null, partnerDuprId ?? null, partnerDuprRating ?? null]
+        `INSERT INTO ${s}.tournament_registrations (id, tournament_id, tournament_event_id, player_id, partner_id, status, team_name, player_dupr_rating, partner_dupr_id, partner_dupr_rating, payment_proof, payment_status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+        [regId, req.params.id, tournamentEventId ?? null, userId, partnerId ?? null, status, teamName ?? null, duprRating ?? null, partnerDuprId ?? null, partnerDuprRating ?? null, paymentProof ?? null, paymentProof ? "PENDING" : "NONE"]
       );
 
       await client.query(
@@ -1409,6 +1430,69 @@ export function createApp() {
   });
 
   // ── Organizer registers another player ───────────────────────────────────
+  // ── Registration payment proof ─────────────────────────────────────────────
+  // Upload (or replace) proof after registering. Player-owned.
+  app.post("/tournaments/:id/registrations/:regId/payment-proof", async (req, res) => {
+    const parsed = z.object({
+      userId: z.string(),
+      paymentProof: z.string().regex(/^data:image\//).max(8_000_000)
+    }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ message: "Provide userId and an image payment proof." });
+    const client = await pool.connect();
+    try {
+      const regRes = await client.query(`SELECT player_id, payment_status FROM ${s}.tournament_registrations WHERE id=$1 AND tournament_id=$2`, [req.params.regId, req.params.id]);
+      if (regRes.rows.length === 0) return res.status(404).json({ message: "Registration not found." });
+      if (regRes.rows[0].player_id !== parsed.data.userId) return res.status(403).json({ message: "Only the registered player can upload payment proof." });
+      if (regRes.rows[0].payment_status === "APPROVED") return res.status(400).json({ message: "Payment is already approved." });
+      await client.query(`UPDATE ${s}.tournament_registrations SET payment_proof=$1, payment_status='PENDING' WHERE id=$2`, [parsed.data.paymentProof, req.params.regId]);
+      return res.json({ message: "Payment proof uploaded.", paymentStatus: "PENDING" });
+    } finally {
+      client.release();
+    }
+  });
+
+  // Organizer views the proof image.
+  app.get("/tournaments/:id/registrations/:regId/payment-proof", async (req, res) => {
+    const organizerId = String(req.query.organizerId ?? "");
+    const client = await pool.connect();
+    try {
+      const tRes = await client.query(`SELECT created_by FROM ${s}.tournaments WHERE id=$1`, [req.params.id]);
+      if (tRes.rows.length === 0) return res.status(404).json({ message: "Tournament not found." });
+      if (tRes.rows[0].created_by !== organizerId) return res.status(403).json({ message: "Organizer only." });
+      const regRes = await client.query(`SELECT payment_proof FROM ${s}.tournament_registrations WHERE id=$1 AND tournament_id=$2`, [req.params.regId, req.params.id]);
+      if (regRes.rows.length === 0) return res.status(404).json({ message: "Registration not found." });
+      if (!regRes.rows[0].payment_proof) return res.status(404).json({ message: "No payment proof on file." });
+      return res.json({ proof: regRes.rows[0].payment_proof });
+    } finally {
+      client.release();
+    }
+  });
+
+  // Organizer approves (proof image is deleted) or rejects (image deleted,
+  // player can re-upload or share proof via the registration contact channel).
+  app.post("/tournaments/:id/registrations/:regId/payment-review", async (req, res) => {
+    const parsed = z.object({
+      organizerId: z.string(),
+      action: z.enum(["APPROVE", "REJECT"])
+    }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ message: "Provide organizerId and action APPROVE or REJECT." });
+    const client = await pool.connect();
+    try {
+      const tRes = await client.query(`SELECT created_by FROM ${s}.tournaments WHERE id=$1`, [req.params.id]);
+      if (tRes.rows.length === 0) return res.status(404).json({ message: "Tournament not found." });
+      if (tRes.rows[0].created_by !== parsed.data.organizerId) return res.status(403).json({ message: "Organizer only." });
+      const newStatus = parsed.data.action === "APPROVE" ? "APPROVED" : "NONE";
+      const r = await client.query(
+        `UPDATE ${s}.tournament_registrations SET payment_status=$1, payment_proof=NULL WHERE id=$2 AND tournament_id=$3 RETURNING id, payment_status`,
+        [newStatus, req.params.regId, req.params.id]
+      );
+      if (r.rows.length === 0) return res.status(404).json({ message: "Registration not found." });
+      return res.json({ registrationId: r.rows[0].id, paymentStatus: r.rows[0].payment_status });
+    } finally {
+      client.release();
+    }
+  });
+
   app.post("/tournaments/:id/register-player", async (req, res) => {
     const bodySchema = z.object({
       organizerId: z.string(),
@@ -2788,11 +2872,17 @@ export function createApp() {
       description: z.string().optional().nullable(),
       maxTeams: z.number().optional().nullable(),
       isDuprReported: z.boolean().optional(),
-      registrationClosed: z.boolean().optional()
+      registrationClosed: z.boolean().optional(),
+      registrationContact: z.string().max(500).optional().nullable(),
+      tournamentContact: z.string().max(500).optional().nullable(),
+      coordinators: z.array(z.object({ name: z.string().min(1).max(80), contact: z.string().max(200).optional(), role: z.string().max(80).optional() })).max(20).optional(),
+      bannerData: z.string().regex(/^data:image\//).max(2_000_000).optional().nullable()
     });
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: "Invalid payload." });
-    const { organizerId, ...fields } = parsed.data;
+    const { organizerId, coordinators: coordsPatch, ...restFields } = parsed.data;
+    const fields: Record<string, any> = { ...restFields };
+    if (coordsPatch !== undefined) fields.coordinators = JSON.stringify(coordsPatch);
     const client = await pool.connect();
     try {
       const tRes = await client.query(`SELECT created_by FROM ${s}.tournaments WHERE id=$1`, [req.params.id]);
@@ -2802,7 +2892,9 @@ export function createApp() {
         name: "name", location: "location", startDate: "start_date", endDate: "end_date",
         registrationStartDate: "registration_start_date", registrationEndDate: "registration_end_date",
         withdrawDeadline: "withdraw_deadline", description: "description", maxTeams: "max_teams",
-        isDuprReported: "is_dupr_reported", registrationClosed: "registration_closed"
+        isDuprReported: "is_dupr_reported", registrationClosed: "registration_closed",
+        registrationContact: "registration_contact", tournamentContact: "tournament_contact",
+        coordinators: "coordinators", bannerData: "banner_data"
       };
       const sets: string[] = [];
       const vals: any[] = [];
@@ -3208,7 +3300,8 @@ function rowToUser(row: any) {
     duprRatingDoubles: row.dupr_rating_doubles != null ? parseFloat(row.dupr_rating_doubles) : undefined,
     duprRatingMixed: row.dupr_rating_mixed != null ? parseFloat(row.dupr_rating_mixed) : undefined,
     externalId: row.external_id ?? undefined,
-    buddyIds: row.buddy_ids ?? []
+    buddyIds: row.buddy_ids ?? [],
+    role: row.role ?? "MEMBER"
   };
 }
 
@@ -3314,6 +3407,10 @@ function rowToTournament(row: any) {
     status: row.status,
     isDuprReported: row.is_dupr_reported ?? false,
     registrationClosed: row.registration_closed ?? false,
+    registrationContact: row.registration_contact ?? undefined,
+    tournamentContact: row.tournament_contact ?? undefined,
+    coordinators: row.coordinators ?? [],
+    hasBanner: !!row.banner_data,
     cancelledReason: row.cancelled_reason ?? undefined,
     cancelledAt: row.cancelled_at ?? undefined,
     createdAt: row.created_at
@@ -3701,7 +3798,7 @@ function assignCourts(
 // They're written as standalone functions and added to app inside createApp().
 
 function registerQuickPlayRoutes(app: ReturnType<typeof express>) {
-  const qs = `"${process.env.DB_SCHEMA || "GoPickle"}"`;
+  const qs = s;
 
   function rowToQpSession(row: any) {
     return {

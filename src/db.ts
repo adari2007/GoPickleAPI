@@ -3,8 +3,6 @@ import pg from "pg";
 
 const { Pool } = pg;
 
-const schema = process.env.DB_SCHEMA || "GoPickle";
-
 export const pool = new Pool({
   host: process.env.DB_HOST || "aws-1-us-west-2.pooler.supabase.com",
   port: Number(process.env.DB_PORT) || 6543,
@@ -14,14 +12,20 @@ export const pool = new Pool({
   ssl: { rejectUnauthorized: false }
 });
 
-export async function initDb() {
+// Provision or migrate one org's schema. Idempotent. Runs inside a single
+// transaction guarded by an advisory xact lock so two concurrent provisions of
+// the same schema serialize (transaction-scoped lock is safe on the Supabase
+// transaction pooler; a whole transaction stays on one server connection).
+// NOTE: never use `SET search_path` here — session state is unreliable through
+// the transaction pooler, and every query in this codebase is schema-qualified.
+export async function initDb(schema: string) {
   const client = await pool.connect();
   try {
+    await client.query("BEGIN");
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [schema]);
+
     // Create schema if not exists
     await client.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
-
-    // Set search_path for this session
-    await client.query(`SET search_path TO "${schema}"`);
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS "${schema}".users (
@@ -140,10 +144,6 @@ export async function initDb() {
       )
     `);
 
-    await client.query(`ALTER TABLE "${schema}".tournament_registrations ADD COLUMN IF NOT EXISTS tournament_event_id TEXT`);
-    await client.query(`ALTER TABLE "${schema}".tournament_matches ADD COLUMN IF NOT EXISTS tournament_event_id TEXT`);
-    await client.query(`ALTER TABLE "${schema}".tournament_registrations ADD COLUMN IF NOT EXISTS team_name TEXT`);
-
     await client.query(`
       CREATE TABLE IF NOT EXISTS "${schema}".tournament_registrations (
         id              TEXT PRIMARY KEY,
@@ -189,6 +189,13 @@ export async function initDb() {
         confirmed_at  TIMESTAMPTZ
       )
     `);
+
+    // These ALTERs must run after the CREATEs above — ADD COLUMN IF NOT EXISTS
+    // throws on a missing table, which broke fresh-schema bootstrap when they
+    // preceded the CREATE TABLE statements.
+    await client.query(`ALTER TABLE "${schema}".tournament_registrations ADD COLUMN IF NOT EXISTS tournament_event_id TEXT`);
+    await client.query(`ALTER TABLE "${schema}".tournament_matches ADD COLUMN IF NOT EXISTS tournament_event_id TEXT`);
+    await client.query(`ALTER TABLE "${schema}".tournament_registrations ADD COLUMN IF NOT EXISTS team_name TEXT`);
 
     // ── Club enhancements ─────────────────────────────────────────────────────
     await client.query(`ALTER TABLE "${schema}".clubs ADD COLUMN IF NOT EXISTS privacy TEXT DEFAULT 'PUBLIC'`);
@@ -423,7 +430,69 @@ export async function initDb() {
     await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS tp_event_pos_null_sdiv ON "${schema}".tournament_placements (tournament_id, event_id, position) WHERE sub_division_id IS NULL`);
     await client.query(`CREATE UNIQUE INDEX IF NOT EXISTS tp_event_sdiv_pos ON "${schema}".tournament_placements (tournament_id, event_id, sub_division_id, position) WHERE sub_division_id IS NOT NULL`);
 
+    // ── Tournament communication & branding ───────────────────────────────────
+    await client.query(`ALTER TABLE "${schema}".tournaments ADD COLUMN IF NOT EXISTS registration_contact TEXT`);
+    await client.query(`ALTER TABLE "${schema}".tournaments ADD COLUMN IF NOT EXISTS tournament_contact TEXT`);
+    await client.query(`ALTER TABLE "${schema}".tournaments ADD COLUMN IF NOT EXISTS coordinators JSONB NOT NULL DEFAULT '[]'`);
+    await client.query(`ALTER TABLE "${schema}".tournaments ADD COLUMN IF NOT EXISTS banner_data TEXT`);
+
+    // ── Registration payment proof (image kept only until approved) ───────────
+    await client.query(`ALTER TABLE "${schema}".tournament_registrations ADD COLUMN IF NOT EXISTS payment_proof TEXT`);
+    await client.query(`ALTER TABLE "${schema}".tournament_registrations ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'NONE'`);
+
+    // ── Multi-tenancy: per-org roles ──────────────────────────────────────────
+    await client.query(`ALTER TABLE "${schema}".users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'MEMBER'`);
+    // Unique email per org. Guarded: the legacy default schema may contain
+    // duplicate emails (ghost users from buddy-add), so a failure is tolerated
+    // there while fresh org schemas get the constraint.
+    await client.query(`DO $$ BEGIN CREATE UNIQUE INDEX IF NOT EXISTS users_email_uniq ON "${schema}".users (lower(email)) WHERE email IS NOT NULL; EXCEPTION WHEN others THEN NULL; END $$`);
+
+    await client.query("COMMIT");
     console.log(`[db] Schema "${schema}" and tables ready.`);
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// ── Control schema: org registry + super admins ──────────────────────────────
+
+export async function initControlDb() {
+  const client = await pool.connect();
+  try {
+    await client.query(`CREATE SCHEMA IF NOT EXISTS "gopickle_control"`);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS "gopickle_control".orgs (
+        id          TEXT PRIMARY KEY,
+        slug        TEXT UNIQUE NOT NULL,
+        name        TEXT NOT NULL,
+        logo_url    TEXT,
+        theme       JSONB NOT NULL DEFAULT '{}',
+        features    JSONB NOT NULL DEFAULT '{}',
+        schema_name TEXT UNIQUE NOT NULL,
+        status      TEXT NOT NULL DEFAULT 'READY',
+        created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `);
+
+    // Uploaded logo (data URL) takes precedence over logo_url when set.
+    await client.query(`ALTER TABLE "gopickle_control".orgs ADD COLUMN IF NOT EXISTS logo_data TEXT`);
+    // Org-level app settings, e.g. default tournament navigation.
+    await client.query(`ALTER TABLE "gopickle_control".orgs ADD COLUMN IF NOT EXISTS settings JSONB NOT NULL DEFAULT '{}'`);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS "gopickle_control".super_admins (
+        id            TEXT PRIMARY KEY,
+        email         TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `);
+
+    console.log(`[db] Control schema ready.`);
   } finally {
     client.release();
   }

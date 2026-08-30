@@ -33,6 +33,7 @@ export interface Org {
   theme: OrgTheme;
   features: OrgFeatures;
   settings: OrgSettings;
+  billing?: OrgBilling;
   schemaName: string;
   status: string;
   createdAt?: string;
@@ -46,6 +47,55 @@ export const DEFAULT_FEATURES: OrgFeatures = {
   leagues: true,
   quickPlay: true
 };
+
+// ── Plan catalog ──────────────────────────────────────────────────────────────
+// Community is the always-free default: Buddies/Clubs/Games/Quick Play. Every
+// other plan additionally unlocks Tournaments and/or Leagues for a priced,
+// time-boxed (or credit-boxed) window. Payment is confirmed out-of-band by a
+// super admin — same manual pattern as tournament payment-proof review — and
+// recorded here for bookkeeping and enforcement.
+export type PlanId =
+  | "community"
+  | "single_tournament"
+  | "tournament_3pack"
+  | "annual_unlimited"
+  | "monthly_flex"
+  | "annual_full"
+  | "enterprise";
+
+export interface PlanDef {
+  id: PlanId;
+  label: string;
+  price: number | null; // null = custom/contracted (enterprise)
+  billingCycle: "free" | "one_time" | "monthly" | "annual" | "custom";
+  unlockedFeatures: Array<"tournaments" | "leagues">;
+  credits: number | null; // null = unlimited while the plan is active
+  expiryDays: number | null; // null = no automatic expiry
+}
+
+export const PLAN_CATALOG: Record<PlanId, PlanDef> = {
+  community:          { id: "community",          label: "Community (Free)",                    price: 0,    billingCycle: "free",     unlockedFeatures: [],                     credits: null, expiryDays: null },
+  single_tournament:  { id: "single_tournament",   label: "Single Tournament",                   price: 30,   billingCycle: "one_time", unlockedFeatures: ["tournaments"],        credits: 1,    expiryDays: 60 },
+  tournament_3pack:   { id: "tournament_3pack",    label: "Tournament 3-Pack",                   price: 75,   billingCycle: "one_time", unlockedFeatures: ["tournaments"],        credits: 3,    expiryDays: 365 },
+  annual_unlimited:   { id: "annual_unlimited",    label: "Annual — Unlimited Tournaments",       price: 99,   billingCycle: "annual",   unlockedFeatures: ["tournaments"],        credits: null, expiryDays: 365 },
+  monthly_flex:       { id: "monthly_flex",        label: "Monthly Flex (Tournaments + Leagues)", price: 18,   billingCycle: "monthly",  unlockedFeatures: ["tournaments", "leagues"], credits: null, expiryDays: 30 },
+  annual_full:        { id: "annual_full",         label: "Annual — Full Organizer",             price: 179,  billingCycle: "annual",   unlockedFeatures: ["tournaments", "leagues"], credits: null, expiryDays: 365 },
+  enterprise:         { id: "enterprise",          label: "Multi-Club / Enterprise",             price: null, billingCycle: "custom",   unlockedFeatures: ["tournaments", "leagues"], credits: null, expiryDays: null }
+};
+
+export interface OrgBilling {
+  planId: PlanId;
+  pricePaid: number | null;
+  startedAt: string;
+  expiresAt: string | null;
+  creditsRemaining: number | null;
+  notes?: string;
+}
+
+export function isPlanExpired(billing: OrgBilling | undefined): boolean {
+  if (!billing?.expiresAt) return false;
+  return new Date(billing.expiresAt).getTime() < Date.now();
+}
 
 // ── Org context (AsyncLocalStorage) ──────────────────────────────────────────
 
@@ -106,6 +156,7 @@ export function rowToOrg(row: any): Org {
     theme: row.theme ?? {},
     features: { ...DEFAULT_FEATURES, ...(row.features ?? {}) },
     settings: row.settings ?? {},
+    billing: row.billing && row.billing.planId ? row.billing : undefined,
     schemaName: row.schema_name,
     status: row.status,
     createdAt: row.created_at
@@ -117,7 +168,23 @@ export async function getOrgBySlug(slug: string): Promise<Org | null> {
   if (hit && Date.now() - hit.fetchedAt < CACHE_TTL_MS) return hit.org;
   const res = await pool.query(`SELECT * FROM ${CONTROL}.orgs WHERE slug = $1`, [slug]);
   if (res.rows.length === 0) return null;
-  const org = rowToOrg(res.rows[0]);
+  let org = rowToOrg(res.rows[0]);
+
+  // Lazy expiry: a plan past its expiresAt loses exactly the features it
+  // granted (tournaments/leagues), regardless of remaining credits — credit
+  // exhaustion is enforced separately at tournament-creation time so existing
+  // events stay manageable.
+  if (isPlanExpired(org.billing)) {
+    const plan = PLAN_CATALOG[org.billing!.planId];
+    const nextFeatures = { ...org.features };
+    for (const f of plan.unlockedFeatures) nextFeatures[f] = false;
+    const upd = await pool.query(
+      `UPDATE ${CONTROL}.orgs SET features = $1 WHERE id = $2 RETURNING *`,
+      [JSON.stringify(nextFeatures), org.id]
+    );
+    org = rowToOrg(upd.rows[0]);
+  }
+
   orgCache.set(slug, { org, fetchedAt: Date.now() });
   return org;
 }

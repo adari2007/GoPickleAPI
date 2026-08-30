@@ -6,7 +6,7 @@ import { z } from "zod";
 import { pool } from "./db.js";
 import { buildDuprCsvRows, toDuprCsv } from "./duprCsv.js";
 import { GameFormat, GameType } from "./types.js";
-import { s, currentOrg, tenantResolver, featureGate } from "./tenant.js";
+import { s, currentOrg, tenantResolver, featureGate, PLAN_CATALOG, bustOrgCache } from "./tenant.js";
 import { requireAuth, signToken } from "./auth.js";
 import { registerOrgRoutes } from "./orgs.js";
 import { registerSuperRoutes } from "./super.js";
@@ -823,6 +823,20 @@ export function createApp() {
 
     const client = await pool.connect();
     try {
+      // Credit-based plans (Single Tournament / 3-Pack) cap how many new
+      // tournaments an org can create; unlimited plans and Community (which
+      // never has Tournaments enabled to begin with) skip this check.
+      const org = currentOrg();
+      const billing = org.billing;
+      if (billing) {
+        const plan = PLAN_CATALOG[billing.planId];
+        if (plan.credits !== null) {
+          if ((billing.creditsRemaining ?? 0) <= 0) {
+            return res.status(402).json({ message: `No tournament credits remaining on the ${plan.label} plan. Purchase another pack or upgrade to an unlimited plan.` });
+          }
+        }
+      }
+
       const id = `t_${nanoid(8)}`;
       const result = await client.query(
         `INSERT INTO ${s}.tournaments
@@ -838,6 +852,18 @@ export function createApp() {
           `INSERT INTO ${s}.tournament_events (id, tournament_id, event_type, skill_level, age_bracket) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
           [eid, id, ev.eventType, ev.skillLevel, ev.ageBracket]
         );
+      }
+
+      // Decrement the credit after a successful create.
+      if (billing) {
+        const plan = PLAN_CATALOG[billing.planId];
+        if (plan.credits !== null) {
+          await pool.query(
+            `UPDATE "gopickle_control".orgs SET billing = jsonb_set(billing, '{creditsRemaining}', to_jsonb(GREATEST(0, (billing->>'creditsRemaining')::int - 1))) WHERE id = $1`,
+            [org.id]
+          );
+          bustOrgCache(org.slug);
+        }
       }
 
       return res.status(201).json({ tournament: rowToTournament(result.rows[0]) });

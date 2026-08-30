@@ -482,6 +482,8 @@ export async function initControlDb() {
     await client.query(`ALTER TABLE "gopickle_control".orgs ADD COLUMN IF NOT EXISTS logo_data TEXT`);
     // Org-level app settings, e.g. default tournament navigation.
     await client.query(`ALTER TABLE "gopickle_control".orgs ADD COLUMN IF NOT EXISTS settings JSONB NOT NULL DEFAULT '{}'`);
+    // Membership plan: { planId, pricePaid, startedAt, expiresAt, creditsRemaining, notes }.
+    await client.query(`ALTER TABLE "gopickle_control".orgs ADD COLUMN IF NOT EXISTS billing JSONB NOT NULL DEFAULT '{}'`);
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS "gopickle_control".super_admins (

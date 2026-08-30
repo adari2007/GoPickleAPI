@@ -3,7 +3,7 @@ import bcrypt from "bcryptjs";
 import { nanoid } from "nanoid";
 import { z } from "zod";
 import { pool } from "./db.js";
-import { bustOrgCache, getOrgBySlug, rowToOrg } from "./tenant.js";
+import { PLAN_CATALOG, PlanId, bustOrgCache, getOrgBySlug, rowToOrg } from "./tenant.js";
 import { requireSuperAdmin, signSuperToken } from "./auth.js";
 import { logoDataSchema, publicOrg, settingsSchema, themeSchema } from "./orgs.js";
 
@@ -102,6 +102,59 @@ export function registerSuperRoutes(app: Express) {
     try {
       const r = await pool.query(`SELECT * FROM ${CONTROL}.orgs ORDER BY created_at ASC`);
       return res.json({ orgs: r.rows.map((row) => publicOrg(rowToOrg(row))) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ── Plan catalog (read-only, for the console's plan picker) ───────────────
+  app.get("/super/plans", requireSuperAdmin, async (_req, res) => {
+    return res.json({ plans: Object.values(PLAN_CATALOG) });
+  });
+
+  // ── Assign a membership plan to an org ─────────────────────────────────────
+  // Records the plan + payment for bookkeeping and immediately sets
+  // Tournaments/Leagues to whatever that plan unlocks (other features are
+  // untouched — they're managed by the separate feature toggles above).
+  app.post("/super/orgs/:slug/billing", requireSuperAdmin, async (req, res, next) => {
+    try {
+      const parsed = z.object({
+        planId: z.enum(Object.keys(PLAN_CATALOG) as [PlanId, ...PlanId[]]),
+        pricePaid: z.number().min(0).nullable().optional(),
+        notes: z.string().max(500).optional()
+      }).safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ message: "Provide a valid planId." });
+
+      const existing = await pool.query(`SELECT * FROM ${CONTROL}.orgs WHERE slug = $1`, [req.params.slug]);
+      if (existing.rows.length === 0) return res.status(404).json({ message: "Unknown organization." });
+
+      const plan = PLAN_CATALOG[parsed.data.planId];
+      const startedAt = new Date();
+      const expiresAt = plan.expiryDays ? new Date(startedAt.getTime() + plan.expiryDays * 86_400_000) : null;
+      const billing = {
+        planId: plan.id,
+        pricePaid: parsed.data.pricePaid ?? plan.price,
+        startedAt: startedAt.toISOString(),
+        expiresAt: expiresAt ? expiresAt.toISOString() : null,
+        creditsRemaining: plan.credits,
+        notes: parsed.data.notes ?? undefined
+      };
+
+      // Tournaments/Leagues follow the new plan exactly; other features keep
+      // whatever the super admin has separately toggled.
+      const currentFeatures = existing.rows[0].features ?? {};
+      const nextFeatures = {
+        ...currentFeatures,
+        tournaments: plan.unlockedFeatures.includes("tournaments"),
+        leagues: plan.unlockedFeatures.includes("leagues")
+      };
+
+      const r = await pool.query(
+        `UPDATE ${CONTROL}.orgs SET billing = $1, features = $2 WHERE slug = $3 RETURNING *`,
+        [JSON.stringify(billing), JSON.stringify(nextFeatures), req.params.slug]
+      );
+      bustOrgCache(req.params.slug);
+      return res.json({ org: publicOrg(rowToOrg(r.rows[0])) });
     } catch (err) {
       next(err);
     }

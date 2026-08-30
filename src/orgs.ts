@@ -8,6 +8,7 @@ import {
   orgContext, rowToOrg, s, schemaNameForSlug
 } from "./tenant.js";
 import { requireAdmin, requireAuth, requireSuperAdmin } from "./auth.js";
+import { PLAN_CATALOG } from "./tenant.js";
 
 const CONTROL = `"gopickle_control"`;
 
@@ -28,6 +29,7 @@ export function publicOrg(org: Org) {
     theme: org.theme,
     features: org.features,
     settings: org.settings,
+    billing: org.billing,
     status: org.status,
     createdAt: org.createdAt
   };
@@ -182,6 +184,23 @@ export function registerOrgRoutes(app: Express) {
     } catch (err) {
       next(err);
     }
+  });
+
+  // ── Org admin: view current plan (read-only; assigned by a super admin) ───
+  app.get("/orgs/:slug/plan", resolveParamOrg, requireAuth, requireAdmin, async (_req, res) => {
+    const org = orgContext.getStore()!;
+    if (!org.billing) return res.json({ plan: null });
+    const plan = PLAN_CATALOG[org.billing.planId];
+    return res.json({
+      plan: {
+        id: plan.id,
+        label: plan.label,
+        pricePaid: org.billing.pricePaid,
+        startedAt: org.billing.startedAt,
+        expiresAt: org.billing.expiresAt,
+        creditsRemaining: org.billing.creditsRemaining
+      }
+    });
   });
 
   // ── Org admin: members & roles ────────────────────────────────────────────

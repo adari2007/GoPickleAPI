@@ -40,7 +40,7 @@ export const settingsSchema = z.object({
   defaultTournamentId: z.string().max(60).nullable().optional()
 }).strict();
 
-export const logoDataSchema = z.string().regex(/^data:image\//).max(1_000_000);
+export const logoDataSchema = z.string().regex(/^data:image\//).max(1_300_000);
 
 // Resolves the org from the :slug path param (instead of the X-Org-Slug
 // header) and enters its context, so requireAuth/requireAdmin and org-schema

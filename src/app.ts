@@ -813,7 +813,7 @@ export function createApp() {
       registrationContact: z.string().max(500).optional(),
       tournamentContact: z.string().max(500).optional(),
       coordinators: z.array(z.object({ name: z.string().min(1).max(80), contact: z.string().max(200).optional(), role: z.string().max(80).optional() })).max(20).optional(),
-      bannerData: z.string().regex(/^data:image\//).max(2_000_000).optional()
+      bannerData: z.string().regex(/^data:image\//).max(2_100_000).optional()
     });
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: "Invalid tournament payload." });
@@ -1176,7 +1176,7 @@ export function createApp() {
       partnerDuprId: z.string().optional(),
       partnerDuprRating: z.number().min(0).max(8).optional(),
       teamName: z.string().min(1).max(60).optional(),
-      paymentProof: z.string().regex(/^data:image\//).max(8_000_000).optional()
+      paymentProof: z.string().regex(/^data:image\//).max(8_100_000).optional()
     });
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: "Invalid registration payload." });
@@ -1531,7 +1531,7 @@ export function createApp() {
   app.post("/tournaments/:id/registrations/:regId/payment-proof", async (req, res) => {
     const parsed = z.object({
       userId: z.string(),
-      paymentProof: z.string().regex(/^data:image\//).max(8_000_000)
+      paymentProof: z.string().regex(/^data:image\//).max(8_100_000)
     }).safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: "Provide userId and an image payment proof." });
     const client = await pool.connect();
@@ -2972,7 +2972,7 @@ export function createApp() {
       registrationContact: z.string().max(500).optional().nullable(),
       tournamentContact: z.string().max(500).optional().nullable(),
       coordinators: z.array(z.object({ name: z.string().min(1).max(80), contact: z.string().max(200).optional(), role: z.string().max(80).optional() })).max(20).optional(),
-      bannerData: z.string().regex(/^data:image\//).max(2_000_000).optional().nullable()
+      bannerData: z.string().regex(/^data:image\//).max(2_100_000).optional().nullable()
     });
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ message: "Invalid payload." });

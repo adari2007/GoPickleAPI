@@ -7,7 +7,7 @@ import { pool } from "./db.js";
 import { buildDuprCsvRows, toDuprCsv } from "./duprCsv.js";
 import { GameFormat, GameType } from "./types.js";
 import { s, currentOrg, tenantResolver, featureGate, PLAN_CATALOG, bustOrgCache } from "./tenant.js";
-import { requireAuth, signToken } from "./auth.js";
+import { requireAdmin, requireAuth, signToken } from "./auth.js";
 import { registerOrgRoutes } from "./orgs.js";
 import { registerSuperRoutes } from "./super.js";
 
@@ -788,7 +788,7 @@ export function createApp() {
 
   // ── Tournaments ───────────────────────────────────────────────────────────
 
-  app.post("/tournaments", async (req, res) => {
+  app.post("/tournaments", requireAdmin, async (req, res) => {
     const divisionSchema = z.object({
       eventType: z.string().min(1),
       skillLevel: z.string().default("OPEN"),

@@ -58,3 +58,8 @@ npm test
 ```
 
 # GoPickleAPI
+
+## Deploy
+
+Hosted on Koyeb (free instance, Washington D.C.) via the `Dockerfile`.
+See [DEPLOY.md](DEPLOY.md).

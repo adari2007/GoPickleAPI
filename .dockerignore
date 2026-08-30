@@ -1,0 +1,12 @@
+node_modules
+dist
+.git
+.gitignore
+.env
+.env.*
+.idea
+test
+scripts
+*.md
+Dockerfile
+.dockerignore
